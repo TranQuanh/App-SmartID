@@ -594,9 +594,10 @@ def reset_password(body: ResetPasswordBody, request: Request) -> dict:
                 status_code=400,
                 detail="Nhập sai mã quá nhiều lần. Vui lòng gửi lại mã mới",
             )
+        # DEF-52: không trả số lần còn lại — tránh lộ email có tài khoản.
         raise HTTPException(
             status_code=400,
-            detail=f"Mã xác thực không đúng. Còn {left} lần thử",
+            detail=_RESET_INVALID_MSG,
         )
 
     # DEF-48: chỉ báo "bị khoá" SAU khi mã đúng (người gửi đã chứng minh sở
@@ -633,3 +634,4 @@ def reset_password(body: ResetPasswordBody, request: Request) -> dict:
 
     audit(user["id"], "auth.password_reset", "user", user["id"], None, ip, device)
     return {"message": "Đặt lại mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới."}
+
