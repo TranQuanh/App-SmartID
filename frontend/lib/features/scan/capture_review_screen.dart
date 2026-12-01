@@ -1,20 +1,19 @@
 import 'dart:async';
-
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 // XFile đọc ảnh được cả mobile lẫn web (KHÔNG dùng Image.file / dart:io).
 import 'package:image_picker/image_picker.dart' show XFile;
-import 'dart:typed_data';
-import '../../core/config/api_config.dart';
+
 import '../../core/image_quality/image_quality.dart';
 import '../../core/image_quality/image_quality_analyzer.dart';
 import '../../core/theme/app_theme.dart';
-import '../../data/api/quality_api_client.dart';
 
 /// Màn xem lại ảnh vừa chụp / chọn + cảnh báo chất lượng ảnh.
 ///
-/// Phân tích trên app (sáng/tối/chói/nhòe/nhiễu/độ phân giải) chạy ngay; song
-/// song gọi server kiểm tra khung thẻ (lệch/nhỏ/mất góc). Cảnh báo CHỈ để tham
-/// khảo: hai nút luôn bấm được, kể cả khi có lỗi nặng hoặc đang chờ server.
+/// Phân tích hoàn toàn trên app (nhòe / tối / lóa / độ phân giải), không gửi
+/// ảnh lên server. KHÔNG kiểm tra ảnh có phải thẻ CCCD — việc đó dựa vào kết
+/// quả trích xuất (ProcessingScreen). Cảnh báo CHỈ để tham khảo: hai nút luôn
+/// bấm được, kể cả khi có lỗi nặng.
 ///
 /// Trả về qua `Navigator.pop`: `true` = dùng ảnh này, `false`/`null` = chụp lại.
 class CaptureReviewScreen extends StatefulWidget {
@@ -32,29 +31,16 @@ class CaptureReviewScreen extends StatefulWidget {
 }
 
 class _CaptureReviewScreenState extends State<CaptureReviewScreen> {
-  final QualityApiClient _api = QualityApiClient();
-
   Uint8List? _bytes;
   bool _loadFailed = false;
 
   List<QualityIssue> _localIssues = const [];
   bool _localDone = false;
 
-  ServerQualityResult? _server;
-  // Chế độ mock không gọi server → coi như đã xong.
-  bool _serverDone = ApiConfig.useMock;
-
   @override
   void initState() {
     super.initState();
-    if (!ApiConfig.useMock) unawaited(_checkServer());
     unawaited(_analyzeLocal());
-  }
-
-  @override
-  void dispose() {
-    _api.dispose();
-    super.dispose();
   }
 
   Future<void> _analyzeLocal() async {
@@ -81,29 +67,9 @@ class _CaptureReviewScreenState extends State<CaptureReviewScreen> {
     });
   }
 
-  Future<void> _checkServer() async {
-    final result = await _api.checkQuality(
-      widget.imagePath,
-      side: widget.isBack ? ApiConfig.sideBack : ApiConfig.sideFront,
-    );
-    if (!mounted) return;
-    setState(() {
-      _server = result;
-      _serverDone = true;
-    });
-  }
-
-  /// Gộp cảnh báo app + server, loại trùng theo `code` (server ghi đè);
-  /// cảnh báo nặng lên trước.
+  /// Cảnh báo nặng lên trước.
   List<QualityIssue> get _issues {
-    final byCode = <String, QualityIssue>{};
-    for (final i in _localIssues) {
-      byCode[i.code] = i;
-    }
-    for (final i in _server?.issues ?? const <QualityIssue>[]) {
-      byCode[i.code] = i;
-    }
-    final list = byCode.values.toList();
+    final list = _localIssues;
     final severe =
         list.where((i) => i.severity == QualitySeverity.severe).toList();
     final warning =
@@ -253,8 +219,11 @@ class _CaptureReviewScreenState extends State<CaptureReviewScreen> {
           const SizedBox(height: 10),
           if (!_localDone)
             _pendingRow('Đang phân tích chất lượng ảnh…')
-          else if (issues.isEmpty && _serverDone)
-            const Text('✓ Ảnh đạt yêu cầu',
+          else if (_loadFailed)
+            const Text('Chưa kiểm tra được chất lượng ảnh',
+                style: TextStyle(fontSize: 13, color: AppColors.muted))
+          else if (issues.isEmpty)
+            const Text('✓ Ảnh đủ sáng, rõ nét',
                 style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
@@ -269,12 +238,12 @@ class _CaptureReviewScreenState extends State<CaptureReviewScreen> {
                       fontWeight: FontWeight.w700,
                       color: AppColors.flagRed)),
             ),
-          if (!_serverDone) _pendingRow('Đang kiểm tra khung thẻ…'),
-          // Server không kiểm tra được (lỗi mạng, backend cũ, chưa cài OpenCV).
-          if (_serverDone && _server == null && !ApiConfig.useMock)
+          if (_localDone)
             const Padding(
               padding: EdgeInsets.only(top: 8),
-              child: Text('Chưa kiểm tra được khung thẻ',
+              child: Text(
+                  'Chỉ kiểm tra độ sáng, độ nét và độ phân giải — hãy tự kiểm '
+                  'tra ảnh có đúng thẻ CCCD, đủ 4 góc.',
                   style: TextStyle(fontSize: 11.5, color: AppColors.muted)),
             ),
         ],

@@ -1,5 +1,7 @@
-/// Phân tích chất lượng ảnh CCCD ngay trên app (sáng/tối/chói/nhòe/nhiễu/độ
-/// phân giải) bằng `package:image` (Dart thuần — chạy cả mobile lẫn web).
+/// Phân tích chất lượng ảnh CCCD ngay trên app — 4 cảnh báo: nhòe, tối, lóa,
+/// độ phân giải — bằng `package:image` (Dart thuần — chạy cả mobile lẫn web).
+/// Không gọi server; KHÔNG kiểm tra ảnh có phải thẻ CCCD (việc đó dựa vào kết
+/// quả trích xuất ở ProcessingScreen).
 ///
 /// KHÔNG import `dart:io`. Chạy nặng nên đẩy qua `compute` (isolate riêng trên
 /// mobile; trên web `compute` chạy cùng luồng — chấp nhận được với ảnh 512px).
@@ -7,6 +9,7 @@
 library;
 
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:image/image.dart' as img;
@@ -48,8 +51,7 @@ List<QualityIssue> _analyze(Uint8List bytes) {
   var image = img.bakeOrientation(decoded);
   final origShort = math.min(image.width, image.height);
 
-  // Thu nhỏ cạnh dài về 512px; `average` ≈ cv2.INTER_AREA ở backend để số đo
-  // nhòe/nhiễu của app và server tương đương nhau.
+  // Thu nhỏ cạnh dài về 512px (ngưỡng nhòe phụ thuộc cỡ ảnh phân tích).
   const target = QualityThresholds.analysisLongSide;
   if (math.max(image.width, image.height) > target) {
     image = image.width >= image.height
@@ -87,45 +89,24 @@ List<QualityIssue> _analyze(Uint8List bytes) {
   final glareRatio = glare / n;
   final darkRatio = darkPx / n;
 
-  // Phương sai Laplacian 3x3 (kernel 4 lân cận, như cv2.Laplacian ksize=1) và
-  // nhiễu = trung vị |pixel − trung bình 3x3| (đếm bằng histogram 0–255).
+  // Phương sai Laplacian 3x3 (kernel 4 lân cận): thấp = nhòe.
   double? lapVar;
-  double? noise;
   if (w >= 3 && h >= 3) {
     var lapSum = 0.0;
     var lapSq = 0.0;
-    final hist = List<int>.filled(256, 0);
     var count = 0;
     for (var y = 1; y < h - 1; y++) {
       for (var x = 1; x < w - 1; x++) {
         final i = y * w + x;
-        final c = gray[i];
-        final up = gray[i - w];
-        final down = gray[i + w];
-        final left = gray[i - 1];
-        final right = gray[i + 1];
-        final lap = up + down + left + right - 4 * c;
+        final lap = gray[i - w] + gray[i + w] + gray[i - 1] + gray[i + 1] -
+            4 * gray[i];
         lapSum += lap;
         lapSq += lap * lap;
-
-        final box = (gray[i - w - 1] +
-                up +
-                gray[i - w + 1] +
-                left +
-                c +
-                right +
-                gray[i + w - 1] +
-                down +
-                gray[i + w + 1]) /
-            9.0;
-        final d = (c - box).abs().round();
-        hist[d > 255 ? 255 : d]++;
         count++;
       }
     }
     final lapMean = lapSum / count;
     lapVar = lapSq / count - lapMean * lapMean;
-    noise = _histMedian(hist, count).toDouble();
   }
 
   final issues = <QualityIssue>[];
@@ -161,12 +142,6 @@ List<QualityIssue> _analyze(Uint8List bytes) {
       severity: QualitySeverity.warning,
       message: 'Ảnh hơi tối — hãy chụp nơi đủ sáng hoặc bật đèn flash',
     ));
-  } else if (mean > QualityThresholds.brightWarning) {
-    issues.add(const QualityIssue(
-      code: 'too_bright',
-      severity: QualitySeverity.warning,
-      message: 'Ảnh quá sáng — tránh nguồn sáng chiếu thẳng hoặc tắt đèn flash',
-    ));
   }
 
   // Chói / lóa.
@@ -201,27 +176,5 @@ List<QualityIssue> _analyze(Uint8List bytes) {
     }
   }
 
-  // Nhiễu (chỉ warning).
-  if (noise != null && noise > QualityThresholds.noiseWarning) {
-    issues.add(const QualityIssue(
-      code: 'noisy',
-      severity: QualitySeverity.warning,
-      message: 'Ảnh bị nhiễu (lấm tấm hạt) — chụp nơi đủ sáng hơn',
-    ));
-  }
-
   return issues;
 }
-
-/// Trung vị từ histogram giá trị nguyên 0–255.
-int _histMedian(List<int> hist, int count) {
-  final half = count ~/ 2;
-  var acc = 0;
-  for (var v = 0; v < hist.length; v++) {
-    acc += hist[v];
-    if (acc > half) return v;
-  }
-  return hist.length - 1;
-}
-
-
