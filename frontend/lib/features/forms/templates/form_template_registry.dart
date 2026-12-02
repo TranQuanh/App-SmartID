@@ -3,9 +3,15 @@ import 'package:flutter/material.dart';
 import '../../../data/models/form_type.dart';
 import '../../../data/models/id_card.dart';
 import 'atm_open_template.dart';
+import 'bank_loan_template.dart';
 import 'health_declare_template.dart';
+import 'hotel_checkin_template.dart';
+import 'job_application_template.dart';
+import 'residence_change_template.dart';
 import 'service_contract_template.dart';
-
+import 'sim_register_template.dart';
+import 'social_insurance_template.dart';
+import 'Vehicle_register_template.dart';
 /// Kiểu dữ liệu truyền vào mỗi template.
 ///
 /// [mode] phân biệt 3 ngữ cảnh render:
@@ -81,6 +87,13 @@ class FormTemplateRegistry {
     'atm_open': (data) => AtmOpenTemplate(data: data),
     'health_declare': (data) => HealthDeclareTemplate(data: data),
     'service_contract': (data) => ServiceContractTemplate(data: data),
+    'bank_loan': (data) => BankLoanTemplate(data: data),
+    'sim_register': (data) => SimRegisterTemplate(data: data),
+    'residence_change': (data) => ResidenceChangeTemplate(data: data),
+    'job_application': (data) => JobApplicationTemplate(data: data),
+    'social_insurance': (data) => SocialInsuranceTemplate(data: data),
+    'hotel_checkin': (data) => HotelCheckinTemplate(data: data),
+    'vehicle_register': (data) => VehicleRegisterTemplate(data: data),
   };
 
   /// Kiểm tra slug có template riêng không.
