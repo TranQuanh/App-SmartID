@@ -87,3 +87,18 @@ desktop.ini
 *.iml
 *.ipr
 *.iws
+
+# --- File log emulator (sinh tu dong khi chay emulator) --------------------
+emulator*.log
+backend.emulator*.log
+auto_label.log
+
+# --- Thu muc du lieu runtime ------------------------------------------------
+/offload_cache/
+/emulator-data/
+
+# --- File migration tam (tao thu cong, khong phai schema chinh) -------------
+backend/migrate_now.sql
+
+# --- File rong / tam --------------------------------------------------------
+count.txt
