@@ -6,6 +6,7 @@
 -- Thay đổi so với phiên bản cũ:
 --   - Thêm tblCccdProfile (nhiều Profile CCCD / user, ngang hàng); chuyển dữ liệu
 --     tblUser.cccd_profile cũ sang bảng mới (cột cũ vẫn giữ, DEPRECATED)
+--   - Role chỉ còn 'admin' | 'user' (bỏ 'viewer', 'operator' → 'user'), có CHECK
 --   - Xoá tblBatchJob (chưa dùng, không có router)
 --   - Xoá cột confidence_scores khỏi tblScanRecord (luôn NULL, không dùng)
 --   - Xoá cột batch_job_id khỏi tblScanRecord (FK tới bảng đã xoá)
@@ -29,15 +30,23 @@ CREATE TABLE IF NOT EXISTS tblUser (
     email              VARCHAR(255) NOT NULL UNIQUE,
     password_hash      VARCHAR(255) NOT NULL,
     full_name          VARCHAR(255),
-    role               VARCHAR(20)  NOT NULL DEFAULT 'user',
+    role               VARCHAR(20)  NOT NULL DEFAULT 'user',      -- 'admin' | 'user'
     is_active          BOOLEAN      NOT NULL DEFAULT TRUE,
     failed_login_count INT          NOT NULL DEFAULT 0,
     locked_until       TIMESTAMP,
     token_version      INT          NOT NULL DEFAULT 0,   -- tăng khi đổi role → vô hiệu token cũ
     cccd_profile       JSONB,                             -- (DEPRECATED — dùng tblCccdProfile)
+    reset_code_hash    VARCHAR(64),                       -- HMAC-SHA256 của mã OTP quên mật khẩu
+    reset_expires_at   TIMESTAMP,                         -- hạn dùng mã OTP (NULL = không có mã)
+    reset_attempts     INT          NOT NULL DEFAULT 0,   -- số lần nhập sai mã hiện tại
     created_at         TIMESTAMP    NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMP    NOT NULL DEFAULT NOW()
 );
+
+-- Migration: 3 cột phục vụ quên mật khẩu qua email (OTP), không thêm bảng mới
+ALTER TABLE tblUser ADD COLUMN IF NOT EXISTS reset_code_hash  VARCHAR(64);
+ALTER TABLE tblUser ADD COLUMN IF NOT EXISTS reset_expires_at TIMESTAMP;
+ALTER TABLE tblUser ADD COLUMN IF NOT EXISTS reset_attempts   INT NOT NULL DEFAULT 0;
 
 -- Migration: thêm cột cccd_profile vào tblUser nếu chưa có
 DO $$
@@ -49,6 +58,14 @@ BEGIN
         ALTER TABLE tblUser ADD COLUMN cccd_profile JSONB;
     END IF;
 END $$;
+
+-- Migration: chỉ còn 2 role 'admin' và 'user' (bỏ 'viewer', đổi 'operator' → 'user').
+-- Đổi dữ liệu cũ TRƯỚC rồi mới thêm CHECK; drop constraint cùng tên trước khi
+-- add để chạy lại nhiều lần không lỗi.
+ALTER TABLE tblUser ALTER COLUMN role SET DEFAULT 'user';
+UPDATE tblUser SET role = 'user' WHERE role IN ('operator', 'viewer');
+ALTER TABLE tblUser DROP CONSTRAINT IF EXISTS chk_tbluser_role;
+ALTER TABLE tblUser ADD CONSTRAINT chk_tbluser_role CHECK (role IN ('admin', 'user'));
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 2. tblRefreshToken — refresh token (hash trong DB, xoay vòng được)
@@ -245,6 +262,12 @@ CREATE TABLE IF NOT EXISTS tblAuditLog (
 CREATE INDEX IF NOT EXISTS idx_audit_user    ON tblAuditLog(user_id);
 CREATE INDEX IF NOT EXISTS idx_audit_created ON tblAuditLog(created_at DESC);
 
+-- Migration (DEF-03): bản cũ ghi mật khẩu dạng rõ vào metadata của user.update
+-- → xoá khoá 'password', thay bằng cờ password_reset. Chạy lại không ảnh hưởng.
+UPDATE tblAuditLog
+SET metadata = (metadata - 'password') || '{"password_reset": true}'::jsonb
+WHERE metadata ? 'password';
+
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 6. tblCccdProfile — Profile CCCD đã lưu của người dùng (nhiều profile / user,
 --    các profile ngang hàng, không có profile "mặc định")
@@ -265,6 +288,9 @@ ALTER TABLE tblCccdProfile DROP COLUMN IF EXISTS is_default;
 
 -- Migration: chuyển tblUser.cccd_profile (1 object, bản cũ) sang tblCccdProfile
 -- (chỉ với user chưa có profile nào → chạy lại nhiều lần không nhân bản dữ liệu)
+-- DEF-07: chuyển xong thì xoá cột cũ (NULL) để profile người dùng đã xoá không
+-- bị chép lại ở lần khởi động sau. INSERT chạy TRƯỚC UPDATE nên dữ liệu chưa
+-- chuyển không bị mất; giá trị rỗng/không phải object cũng được dọn luôn.
 DO $$
 BEGIN
     INSERT INTO tblCccdProfile (user_id, data)
@@ -274,10 +300,12 @@ BEGIN
       AND jsonb_typeof(u.cccd_profile) = 'object'
       AND u.cccd_profile <> '{}'::jsonb
       AND NOT EXISTS (SELECT 1 FROM tblCccdProfile p WHERE p.user_id = u.id);
+
+    UPDATE tblUser SET cccd_profile = NULL WHERE cccd_profile IS NOT NULL;
 END $$;
 
 -- ─────────────────────────────────────────────────────────────────────────────
--- Seed: 3 loại biểu mẫu (khớp kFormTypes phía frontend)
+-- Seed: 10 loại biểu mẫu (khớp kFormTypes phía frontend)
 -- ON CONFLICT DO UPDATE để DB cũ được làm mới sang JSONB có label/hint.
 -- ─────────────────────────────────────────────────────────────────────────────
 INSERT INTO tblFormType (slug, name, description, requires_front, requires_back, required_fields, layout)
@@ -297,14 +325,8 @@ VALUES
      'Tờ khai sức khỏe phục vụ khám chữa bệnh.',
      TRUE, TRUE,
      JSONB_BUILD_ARRAY(
-         JSONB_BUILD_OBJECT('key', 'phone',              'label', 'Số điện thoại liên hệ',                     'hint', 'Nhập số điện thoại đang sử dụng'),
-         JSONB_BUILD_OBJECT('key', 'symptoms',           'label', 'Triệu chứng (nếu có)',                      'hint', 'Nhập triệu chứng hoặc ghi "Không"'),
-         JSONB_BUILD_OBJECT('key', 'provinces_visited',  'label', 'Địa phương đã đi (14 ngày)',                'hint', 'Liệt kê tỉnh/thành phố, mỗi địa phương một dòng'),
-         JSONB_BUILD_OBJECT('key', 'from_outbreak_area', 'label', 'Đi đến/ở/về từ vùng dịch',                 'hint', 'co hoặc khong'),
-         JSONB_BUILD_OBJECT('key', 'contact_suspected',  'label', 'Tiếp xúc người nghi ngờ mắc bệnh',         'hint', 'co hoặc khong'),
-         JSONB_BUILD_OBJECT('key', 'contact_symptoms',   'label', 'Tiếp xúc người có triệu chứng sốt/ho',     'hint', 'co hoặc khong'),
-         JSONB_BUILD_OBJECT('key', 'has_fever_cough',    'label', 'Hiện có sốt/ho/khó thở/đau họng',          'hint', 'co hoặc khong'),
-         JSONB_BUILD_OBJECT('key', 'existing_conditions','label', 'Bệnh nền hiện có',                          'hint', 'Ghi tên bệnh hoặc "Không có"')
+         JSONB_BUILD_OBJECT('key', 'phone',    'label', 'Số điện thoại liên hệ',  'hint', 'Nhập số điện thoại đang sử dụng'),
+         JSONB_BUILD_OBJECT('key', 'symptoms', 'label', 'Triệu chứng (nếu có)',   'hint', 'Nhập triệu chứng hoặc ghi "Không"')
      ),
      NULL),
 
@@ -315,6 +337,88 @@ VALUES
      JSONB_BUILD_ARRAY(
          JSONB_BUILD_OBJECT('key', 'phone',   'label', 'Số điện thoại liên hệ', 'hint', 'Nhập số điện thoại đang sử dụng'),
          JSONB_BUILD_OBJECT('key', 'company', 'label', 'Công ty / đơn vị',      'hint', 'Nhập tên công ty nếu ký thay tổ chức')
+     ),
+     NULL),
+
+    ('bank_loan',
+     'Đề nghị vay vốn tiêu dùng',
+     'Giấy đề nghị vay vốn cá nhân tại ngân hàng.',
+     TRUE, TRUE,
+     JSONB_BUILD_ARRAY(
+         JSONB_BUILD_OBJECT('key', 'phone',          'label', 'Số điện thoại liên hệ',         'hint', 'Nhập số điện thoại đang sử dụng'),
+         JSONB_BUILD_OBJECT('key', 'monthly_income', 'label', 'Thu nhập bình quân hằng tháng', 'hint', 'Ví dụ: 15.000.000 đồng'),
+         JSONB_BUILD_OBJECT('key', 'loan_amount',    'label', 'Số tiền đề nghị vay',           'hint', 'Ví dụ: 50.000.000 đồng'),
+         JSONB_BUILD_OBJECT('key', 'loan_purpose',   'label', 'Mục đích vay',                  'hint', 'Ví dụ: Mua sắm thiết bị gia đình')
+     ),
+     NULL),
+
+    ('sim_register',
+     'Đăng ký thông tin thuê bao',
+     'Chuẩn hoá thông tin chủ thuê bao di động theo CCCD.',
+     TRUE, TRUE,
+     JSONB_BUILD_ARRAY(
+         JSONB_BUILD_OBJECT('key', 'subscriber_number', 'label', 'Số thuê bao', 'hint', 'Số điện thoại cần đăng ký'),
+         JSONB_BUILD_OBJECT('key', 'carrier',           'label', 'Nhà mạng',    'hint', 'Ví dụ: Viettel, VinaPhone, MobiFone')
+     ),
+     NULL),
+
+    ('residence_change',
+     'Thay đổi thông tin cư trú',
+     'Tờ khai thay đổi thông tin cư trú (mẫu CT01).',
+     TRUE, TRUE,
+     JSONB_BUILD_ARRAY(
+         JSONB_BUILD_OBJECT('key', 'phone',          'label', 'Số điện thoại liên hệ',  'hint', 'Nhập số điện thoại đang sử dụng'),
+         JSONB_BUILD_OBJECT('key', 'change_content', 'label', 'Nội dung đề nghị',       'hint', 'Ví dụ: Đăng ký tạm trú'),
+         JSONB_BUILD_OBJECT('key', 'new_address',    'label', 'Địa chỉ nơi cư trú mới', 'hint', 'Số nhà, đường, phường/xã, tỉnh/thành phố')
+     ),
+     NULL),
+
+    ('job_application',
+     'Đơn xin việc',
+     'Đơn ứng tuyển kèm thông tin cá nhân của ứng viên.',
+     TRUE, TRUE,
+     JSONB_BUILD_ARRAY(
+         JSONB_BUILD_OBJECT('key', 'company',   'label', 'Công ty ứng tuyển',             'hint', 'Tên công ty nhận đơn'),
+         JSONB_BUILD_OBJECT('key', 'position',  'label', 'Vị trí ứng tuyển',              'hint', 'Ví dụ: Nhân viên kinh doanh'),
+         JSONB_BUILD_OBJECT('key', 'education', 'label', 'Trình độ học vấn / chuyên môn', 'hint', 'Ví dụ: Cử nhân Quản trị kinh doanh'),
+         JSONB_BUILD_OBJECT('key', 'phone',     'label', 'Số điện thoại liên hệ',         'hint', 'Nhập số điện thoại đang sử dụng'),
+         JSONB_BUILD_OBJECT('key', 'email',     'label', 'Email',                         'hint', 'Địa chỉ email liên hệ')
+     ),
+     NULL),
+
+    ('social_insurance',
+     'Tham gia BHXH, BHYT',
+     'Tờ khai tham gia bảo hiểm xã hội, bảo hiểm y tế (TK1-TS).',
+     TRUE, TRUE,
+     JSONB_BUILD_ARRAY(
+         JSONB_BUILD_OBJECT('key', 'phone',     'label', 'Số điện thoại liên hệ',              'hint', 'Nhập số điện thoại đang sử dụng'),
+         JSONB_BUILD_OBJECT('key', 'workplace', 'label', 'Đơn vị công tác',                    'hint', 'Tên cơ quan, công ty đang làm việc'),
+         JSONB_BUILD_OBJECT('key', 'hospital',  'label', 'Nơi đăng ký khám chữa bệnh ban đầu', 'hint', 'Ví dụ: Bệnh viện Đa khoa quận 1')
+     ),
+     NULL),
+
+    ('hotel_checkin',
+     'Khai báo lưu trú',
+     'Phiếu khai báo lưu trú tại khách sạn, nhà nghỉ.',
+     TRUE, TRUE,
+     JSONB_BUILD_ARRAY(
+         JSONB_BUILD_OBJECT('key', 'phone',         'label', 'Số điện thoại liên hệ', 'hint', 'Nhập số điện thoại đang sử dụng'),
+         JSONB_BUILD_OBJECT('key', 'room_number',   'label', 'Số phòng',              'hint', 'Ví dụ: 305'),
+         JSONB_BUILD_OBJECT('key', 'checkin_date',  'label', 'Ngày đến',              'hint', 'DD/MM/YYYY'),
+         JSONB_BUILD_OBJECT('key', 'checkout_date', 'label', 'Ngày đi (dự kiến)',     'hint', 'DD/MM/YYYY')
+     ),
+     NULL),
+
+    ('vehicle_register',
+     'Đăng ký xe máy',
+     'Giấy khai đăng ký xe mô tô, xe gắn máy.',
+     TRUE, TRUE,
+     JSONB_BUILD_ARRAY(
+         JSONB_BUILD_OBJECT('key', 'phone',          'label', 'Số điện thoại liên hệ', 'hint', 'Nhập số điện thoại đang sử dụng'),
+         JSONB_BUILD_OBJECT('key', 'vehicle_brand',  'label', 'Nhãn hiệu, số loại',    'hint', 'Ví dụ: Honda Vision'),
+         JSONB_BUILD_OBJECT('key', 'vehicle_color',  'label', 'Màu sơn',               'hint', 'Ví dụ: Đỏ đen'),
+         JSONB_BUILD_OBJECT('key', 'engine_number',  'label', 'Số máy',                'hint', 'In trên lốc máy / hoá đơn'),
+         JSONB_BUILD_OBJECT('key', 'chassis_number', 'label', 'Số khung',              'hint', 'In trên khung xe / hoá đơn')
      ),
      NULL)
 

@@ -16,17 +16,27 @@ Quy tắc bảo mật (khớp tài liệu):
 
 from __future__ import annotations
 
-import json
+import hashlib
+import hmac
 import logging
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    status,
+)
 from pydantic import BaseModel, Field
 
-from . import config, db, redis_client
-from .audit import audit
+from . import config, db, mailer, redis_client
+from .audit import DEVICE_INFO_MAX_LEN, IP_MAX_LEN, audit, clip
 from .deps import get_current_user
 from .security import (
     create_access_token,
@@ -42,6 +52,11 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 # Email tối thiểu hợp lệ (đủ chặt để chặn rác, không quá chặt cho miền quốc tế).
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# DEF-14: tên đăng nhập khớp client (`Validators.username` trong
+# lib/core/validation/validators.dart): 3–32 ký tự, chữ/số/_, bắt đầu bằng chữ.
+USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+USERNAME_MSG = "Tên đăng nhập 3–32 ký tự (chữ/số/_), bắt đầu bằng chữ"
 
 
 # Hash mật khẩu "dummy" cố định — dùng khi user không tồn tại để thời gian phản
@@ -78,6 +93,16 @@ class ChangePasswordBody(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class ForgotPasswordBody(BaseModel):
+    email: str = Field(max_length=255)
+
+
+class ResetPasswordBody(BaseModel):
+    email: str = Field(max_length=255)
+    code: str = Field(max_length=16)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
 def _validate_password(password: str) -> Optional[str]:
     """Kiểm tra mật khẩu: ≥8 ký tự và có cả chữ lẫn số. Trả thông báo lỗi hoặc None."""
     if len(password) < 8:
@@ -87,10 +112,19 @@ def _validate_password(password: str) -> Optional[str]:
     return None
 
 
+def _validate_username(username: str) -> Optional[str]:
+    """Kiểm tra tên đăng nhập (đã strip) khi đăng ký/tạo tài khoản. Trả thông
+    báo lỗi hoặc None. Đăng nhập KHÔNG kiểm (tài khoản cũ vẫn vào được)."""
+    if not (3 <= len(username) <= 32) or not USERNAME_RE.match(username):
+        return USERNAME_MSG
+    return None
+
+
 def _client_meta(request: Request) -> tuple[str, str]:
     """(ip_address, device_info) cho audit + refresh token."""
-    ip = request.client.host if request.client else None
-    device = request.headers.get("user-agent")
+    # DEF-05: cắt ngắn cho vừa cột VARCHAR(45)/VARCHAR(255) (tránh lỗi 500).
+    ip = clip(request.client.host if request.client else None, IP_MAX_LEN)
+    device = clip(request.headers.get("user-agent"), DEVICE_INFO_MAX_LEN)
     return ip, device
 
 
@@ -118,9 +152,15 @@ def _issue_tokens(
 
 
 def _find_user_by_identifier(identifier: str) -> Optional[dict]:
-    """Email hoặc username → user. Nếu chứa '@' coi là email."""
+    """Email hoặc username → user. Nếu chứa '@' coi là email.
+
+    DEF-13: email so không phân biệt hoa thường (người dùng gõ chữ hoa vẫn vào
+    được). Username giữ so khớp chính xác để không khớp nhầm hai tài khoản cũ
+    chỉ khác hoa/thường."""
     if "@" in identifier:
-        return db.fetch_one("SELECT * FROM tblUser WHERE email = %s", (identifier,))
+        return db.fetch_one(
+            "SELECT * FROM tblUser WHERE lower(email) = lower(%s)", (identifier,)
+        )
     return db.fetch_one("SELECT * FROM tblUser WHERE username = %s", (identifier,))
 
 
@@ -141,9 +181,15 @@ def register(body: RegisterBody, request: Request) -> dict:
     username = body.username.strip()
     email = body.email.strip().lower()
     full_name = body.full_name.strip()
+    un_err = _validate_username(username)
+    if un_err:
+        raise HTTPException(status_code=400, detail=un_err)
 
+    # DEF-13/14: kiểm trùng không phân biệt hoa thường (bằng truy vấn, không
+    # thêm index/constraint).
     exists = db.fetch_one(
-        "SELECT id FROM tblUser WHERE username = %s OR email = %s",
+        "SELECT id FROM tblUser WHERE lower(username) = lower(%s) "
+        "OR lower(email) = lower(%s)",
         (username, email),
     )
     if exists:
@@ -196,8 +242,9 @@ def login(body: LoginBody, request: Request) -> dict:
         raise HTTPException(status_code=401, detail="Sai tên đăng nhập hoặc mật khẩu")
 
     # Khóa tài khoản
-    if user["locked_until"] and user["locked_until"] > _now_naive():
-        remaining = user["locked_until"] - _now_naive()
+    now = _now_naive()
+    if user["locked_until"] and user["locked_until"] > now:
+        remaining = user["locked_until"] - now
         minutes = max(1, int(remaining.total_seconds() // 60))
         raise HTTPException(
             status_code=423,
@@ -207,16 +254,23 @@ def login(body: LoginBody, request: Request) -> dict:
         raise HTTPException(status_code=403, detail="Tài khoản đã bị khóa")
 
     if not verify_password(body.password, user["password_hash"]):
-        # Dùng SQL atomic để tránh lost-update khi nhiều request đăng nhập song song.
-        locked_until = None
+        # DEF-39: tăng bộ đếm NGAY TRONG PostgreSQL (một câu UPDATE nguyên tử).
+        # Đọc giá trị ra Python rồi ghi đè sẽ mất lượt đếm khi nhiều request
+        # sai mật khẩu chạy song song → brute-force vượt được cơ chế khóa.
+        # DEF-16: khóa đã hết hạn → đếm lại từ 1 (không bị khóa lại ngay).
         row = db.fetch_one(
-            "UPDATE tblUser "
-            "SET failed_login_count = failed_login_count + 1 "
-            "WHERE id = %s "
-            "RETURNING failed_login_count, locked_until",
-            (user["id"],),
+            "UPDATE tblUser SET "
+            "failed_login_count = CASE "
+            "  WHEN locked_until IS NOT NULL AND locked_until <= %s THEN 1 "
+            "  ELSE failed_login_count + 1 END, "
+            "locked_until = CASE "
+            "  WHEN locked_until IS NOT NULL AND locked_until <= %s THEN NULL "
+            "  ELSE locked_until END "
+            "WHERE id = %s RETURNING failed_login_count",
+            (now, now, user["id"]),
         )
-        fails = row["failed_login_count"] if row else 1
+        fails = int(row["failed_login_count"]) if row else 1
+        locked_until = None
         if fails >= config.MAX_LOGIN_FAILS:
             locked_until = _now_naive() + timedelta(minutes=config.LOCK_MINUTES)
             db.execute(
@@ -238,15 +292,17 @@ def login(body: LoginBody, request: Request) -> dict:
         "UPDATE tblUser SET failed_login_count = 0, locked_until = NULL WHERE id = %s",
         (user["id"],),
     )
+    # device_info client gửi có thể dài → cắt ngắn thay vì từ chối đăng nhập.
+    login_device = clip(body.device_info, DEVICE_INFO_MAX_LEN) or device
     with db.get_conn() as conn:
         fresh = conn.execute(
             "SELECT * FROM tblUser WHERE id = %s", (user["id"],)
         ).fetchone()
-        tokens = _issue_tokens(conn, fresh, body.device_info or device, ip)
+        tokens = _issue_tokens(conn, fresh, login_device, ip)
         conn.commit()
 
     audit(user["id"], "auth.login", "user", user["id"],
-          {"identifier": identifier, "device": body.device_info or device}, ip, device)
+          {"identifier": identifier, "device": login_device}, ip, device)
     return {
         "message": "Đăng nhập thành công",
         "data": {
@@ -340,52 +396,8 @@ def me(user: dict = Depends(get_current_user)) -> dict:
     }
 
 
-@router.get("/profile")
-def get_profile(user: dict = Depends(get_current_user)) -> dict:
-    """Lấy thông tin profile CCCD đã lưu của user.
-
-    DEPRECATED — dùng /api/v1/profiles (bảng tblCccdProfile). Giữ lại để tương thích bản app cũ.
-    """
-    row = db.fetch_one("SELECT cccd_profile FROM tblUser WHERE id = %s", (user["id"],))
-    prof = row.get("cccd_profile") if row else None
-    if isinstance(prof, str):
-        try:
-            prof = json.loads(prof)
-        except Exception:
-            pass
-    return {"profile": prof}
-
-
-@router.put("/profile")
-def update_profile(body: dict, request: Request, user: dict = Depends(get_current_user)) -> dict:
-    """Cập nhật thông tin profile CCCD của user.
-
-    DEPRECATED — dùng /api/v1/profiles (bảng tblCccdProfile). Giữ lại để tương thích bản app cũ.
-    """
-    ip, device = _client_meta(request)
-    data = body.get("profile", body)
-    prof_json = json.dumps(data) if data else None
-    db.execute(
-        "UPDATE tblUser SET cccd_profile = %s, updated_at = NOW() WHERE id = %s",
-        (prof_json, user["id"]),
-    )
-    audit(user["id"], "profile.update", "user", user["id"], None, ip, device)
-    return {"message": "Cập nhật profile thành công", "profile": data}
-
-
-@router.delete("/profile")
-def delete_profile(request: Request, user: dict = Depends(get_current_user)) -> dict:
-    """Xóa thông tin profile CCCD của user.
-
-    DEPRECATED — dùng /api/v1/profiles (bảng tblCccdProfile). Giữ lại để tương thích bản app cũ.
-    """
-    ip, device = _client_meta(request)
-    db.execute(
-        "UPDATE tblUser SET cccd_profile = NULL, updated_at = NOW() WHERE id = %s",
-        (user["id"],),
-    )
-    audit(user["id"], "profile.delete", "user", user["id"], None, ip, device)
-    return {"message": "Đã xóa profile thành công"}
+# DEF-07: đã bỏ GET/PUT/DELETE /auth/profile (DEPRECATED, ghi vào cột cũ
+# tblUser.cccd_profile) — Profile CCCD dùng /api/v1/profiles (tblCccdProfile).
 
 
 @router.post("/change-password")
@@ -395,9 +407,10 @@ def change_password(
     user: dict = Depends(get_current_user),
 ) -> dict:
     """
-    Đổi mật khẩu: xác minh mật khẩu hiện tại, đặt mật khẩu mới, thu hồi mọi
-    phiên khác (bump token_version + revoke refresh token) — token hiện tại vẫn
-    dùng được tới khi hết hạn.
+    Đổi mật khẩu: xác minh mật khẩu hiện tại, đặt mật khẩu mới, thu hồi MỌI
+    phiên kể cả phiên hiện tại (bump token_version + revoke refresh token) —
+    access token đang dùng bị từ chối ngay ở request kế tiếp (tok_ver lệch),
+    client phải đăng nhập lại bằng mật khẩu mới.
 
     P2 quyết định: KHÔNG dùng OTP (không có hạ tầng SMS/email thật) — chỉ cần
     người dùng chứng minh mật khẩu hiện tại.
@@ -415,16 +428,16 @@ def change_password(
     if body.current_password == body.new_password:
         raise HTTPException(status_code=400, detail="Mật khẩu mới trùng mật khẩu hiện tại")
 
-    # Đổi hash + tăng token_version → mọi JWT/refresh cũ của CÁC PHIÊN KHÁC bị
-    # vô hiệu. Phiên hiện tại tiếp tục sống (token_version không nằm trong
-    # kiểm tra của chính request này sau khi đổi — không ảnh hưởng tới trả lời).
+    # Đổi hash + tăng token_version → mọi access token cũ (KỂ CẢ token của
+    # phiên hiện tại) bị get_current_user từ chối từ request kế tiếp. Request
+    # này vẫn trả lời bình thường vì user đã được xác thực trước khi đổi.
     db.execute(
         "UPDATE tblUser SET password_hash = %s, token_version = token_version + 1, "
         "updated_at = NOW() WHERE id = %s",
         (hash_password(body.new_password), user["id"]),
     )
-    # Revoke các refresh token KHÁC phiên hiện tại. Cách đơn giản và an toàn:
-    # thu hồi hết refresh token đang sống (bắt buộc đăng nhập lại sau này).
+    # Thu hồi hết refresh token đang sống của user, kể cả của phiên hiện tại
+    # (bắt buộc đăng nhập lại trên mọi thiết bị).
     db.execute(
         "UPDATE tblRefreshToken SET revoked_at = NOW() "
         "WHERE user_id = %s AND revoked_at IS NULL AND expires_at > NOW()",
@@ -435,3 +448,190 @@ def change_password(
     audit(user["id"], "auth.change_password", "user", user["id"],
           None, ip, device)
     return {"message": "Đã đổi mật khẩu. Vui lòng đăng nhập lại bằng mật khẩu mới."}
+
+
+# ── Quên mật khẩu qua email (OTP 6 số) ─────────────────────────────────────
+# Lưu mã ngay trên tblUser (3 cột reset_code_hash / reset_expires_at /
+# reset_attempts) — không thêm bảng. Mọi phép so sánh thời gian dùng NOW()
+# của PostgreSQL để không lệch múi giờ giữa Python và DB.
+
+_FORGOT_MSG = (
+    "Nếu email đã đăng ký tài khoản, mã xác thực đã được gửi tới email đó. "
+    "Vui lòng kiểm tra hộp thư (cả mục Spam)."
+)
+_RESET_INVALID_MSG = "Mã xác thực không đúng hoặc đã hết hạn"
+
+
+def _reset_code_hash(user_id, code: str) -> str:
+    """HMAC-SHA256 (khoá = JWT_SECRET) của mã OTP, gắn với user_id.
+    Lộ DB cũng không dò ngược được mã nếu không có secret của server."""
+    msg = f"{user_id}:{code}".encode()
+    return hmac.new(config.JWT_SECRET.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def _check_reset_rate(bucket: str, ip: Optional[str]) -> None:
+    """DEF-49: giới hạn số request quên/đặt lại mật khẩu theo IP → 429."""
+    if redis_client.hit_rate_limit(
+        bucket, ip or "unknown",
+        config.RESET_RATE_LIMIT, config.RESET_RATE_WINDOW_SECONDS,
+    ):
+        minutes = max(1, config.RESET_RATE_WINDOW_SECONDS // 60)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Bạn thao tác quá nhiều lần. Vui lòng thử lại sau {minutes} phút",
+        )
+
+
+@router.post("/forgot-password")
+def forgot_password(
+    body: ForgotPasswordBody, request: Request, background: BackgroundTasks
+) -> dict:
+    """
+    Bước 1: người dùng nhập email → server gửi mã OTP 6 số (hiệu lực
+    RESET_CODE_TTL_MIN phút).
+
+    Luôn trả CÙNG một thông báo dù email có tồn tại hay không (chống dò tài
+    khoản). Email được gửi ở background sau khi trả response nên thời gian
+    phản hồi cũng không lộ thông tin.
+    """
+    email = body.email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(status_code=400, detail="Email không hợp lệ")
+
+    ip, device = _client_meta(request)
+    _check_reset_rate("forgot", ip)
+    user = db.fetch_one(
+        "SELECT id, email, full_name, username, is_active FROM tblUser "
+        "WHERE lower(email) = lower(%s)",
+        (email,),
+    )
+    if user is None or not user["is_active"]:
+        audit(None, "auth.password_reset_request", "user",
+              user["id"] if user else None,
+              {"email": email, "sent": False}, ip, device)
+        return {"message": _FORGOT_MSG}
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    ttl = config.RESET_CODE_TTL_MIN
+    # Một câu UPDATE nguyên tử: chỉ ghi mã mới khi mã trước đã được gửi quá
+    # RESET_RESEND_SECONDS giây (thời điểm gửi = reset_expires_at - TTL).
+    row = db.fetch_one(
+        "UPDATE tblUser SET reset_code_hash = %s, "
+        "reset_expires_at = NOW() + make_interval(mins => %s), "
+        "reset_attempts = 0 "
+        "WHERE id = %s AND (reset_expires_at IS NULL OR "
+        "  reset_expires_at - make_interval(mins => %s) "
+        "  + make_interval(secs => %s) <= NOW()) "
+        "RETURNING id",
+        (_reset_code_hash(user["id"], code), ttl, user["id"], ttl,
+         config.RESET_RESEND_SECONDS),
+    )
+    if row is None:
+        # Còn trong thời gian chờ gửi lại → không gửi, vẫn trả thông báo chung.
+        return {"message": _FORGOT_MSG}
+
+    background.add_task(
+        mailer.send_reset_code, user["email"],
+        user["full_name"] or user["username"], code,
+    )
+    audit(user["id"], "auth.password_reset_request", "user", user["id"],
+          {"sent": True}, ip, device)
+    return {"message": _FORGOT_MSG}
+
+
+@router.post("/reset-password")
+def reset_password(body: ResetPasswordBody, request: Request) -> dict:
+    """
+    Bước 2: email + mã OTP + mật khẩu mới → đặt lại mật khẩu.
+
+    - Mã sai quá RESET_MAX_ATTEMPTS lần → mã bị huỷ, phải xin mã mới.
+    - Thành công: đổi hash, xoá mã (chỉ dùng 1 lần), gỡ khoá đăng nhập tạm,
+      tăng token_version + thu hồi mọi refresh token (đăng xuất mọi thiết bị).
+    """
+    pw_err = _validate_password(body.new_password)
+    if pw_err:
+        raise HTTPException(status_code=400, detail=pw_err)
+
+    email = body.email.strip().lower()
+    code = body.code.strip()
+    ip, device = _client_meta(request)
+    _check_reset_rate("reset", ip)
+
+    user = db.fetch_one(
+        "SELECT id, is_active FROM tblUser WHERE lower(email) = lower(%s)",
+        (email,),
+    )
+    # DEF-48: KHÔNG kiểm is_active ở đây — trước khi mã được xác nhận, mọi
+    # trường hợp (email không tồn tại, tài khoản bị khoá, mã sai) đều trả
+    # cùng một lỗi 400, không lộ trạng thái tài khoản.
+    if user is None or not re.fullmatch(r"\d{6}", code):
+        raise HTTPException(status_code=400, detail=_RESET_INVALID_MSG)
+
+    # Tính 1 lượt thử NGUYÊN TỬ trước khi so mã → request song song không
+    # vượt được giới hạn số lần thử.
+    row = db.fetch_one(
+        "UPDATE tblUser SET reset_attempts = reset_attempts + 1 "
+        "WHERE id = %s AND reset_code_hash IS NOT NULL "
+        "AND reset_expires_at > NOW() AND reset_attempts < %s "
+        "RETURNING reset_code_hash, reset_attempts",
+        (user["id"], config.RESET_MAX_ATTEMPTS),
+    )
+    if row is None:
+        raise HTTPException(status_code=400, detail=_RESET_INVALID_MSG)
+
+    expected = _reset_code_hash(user["id"], code)
+    if not hmac.compare_digest(expected, row["reset_code_hash"]):
+        left = config.RESET_MAX_ATTEMPTS - int(row["reset_attempts"])
+        audit(user["id"], "auth.password_reset_failed", "user", user["id"],
+              {"attempt": int(row["reset_attempts"])}, ip, device)
+        if left <= 0:
+            db.execute(
+                "UPDATE tblUser SET reset_code_hash = NULL, reset_expires_at = NULL "
+                "WHERE id = %s",
+                (user["id"],),
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Nhập sai mã quá nhiều lần. Vui lòng gửi lại mã mới",
+            )
+        # DEF-52: không trả số lần còn lại — tránh lộ email có tài khoản.
+        raise HTTPException(
+            status_code=400,
+            detail=_RESET_INVALID_MSG,
+        )
+
+    # DEF-48: chỉ báo "bị khoá" SAU khi mã đúng (người gửi đã chứng minh sở
+    # hữu email). forgot-password không phát mã cho tài khoản bị khoá, nên
+    # nhánh này chỉ xảy ra khi admin khoá sau lúc mã đã được gửi.
+    if not user["is_active"]:
+        db.execute(
+            "UPDATE tblUser SET reset_code_hash = NULL, reset_expires_at = NULL "
+            "WHERE id = %s",
+            (user["id"],),
+        )
+        raise HTTPException(status_code=403, detail="Tài khoản đã bị khóa")
+
+    # Đúng mã → đổi mật khẩu; WHERE reset_code_hash = mã vừa khớp để 2 request
+    # cùng mã chỉ một request thành công.
+    with db.get_conn() as conn:
+        updated = conn.execute(
+            "UPDATE tblUser SET password_hash = %s, "
+            "token_version = token_version + 1, "
+            "reset_code_hash = NULL, reset_expires_at = NULL, reset_attempts = 0, "
+            "failed_login_count = 0, locked_until = NULL, updated_at = NOW() "
+            "WHERE id = %s AND reset_code_hash = %s RETURNING id",
+            (hash_password(body.new_password), user["id"], expected),
+        ).fetchone()
+        if updated is None:
+            conn.rollback()
+            raise HTTPException(status_code=400, detail=_RESET_INVALID_MSG)
+        conn.execute(
+            "UPDATE tblRefreshToken SET revoked_at = NOW() "
+            "WHERE user_id = %s AND revoked_at IS NULL AND expires_at > NOW()",
+            (user["id"],),
+        )
+        conn.commit()
+
+    audit(user["id"], "auth.password_reset", "user", user["id"], None, ip, device)
+    return {"message": "Đặt lại mật khẩu thành công. Vui lòng đăng nhập bằng mật khẩu mới."}
+
