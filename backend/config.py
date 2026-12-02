@@ -54,7 +54,7 @@ REDIS_RETRY_SECONDS: float = float(os.getenv("REDIS_RETRY_SECONDS", "30"))
 # Public URL (ngrok, tên miền tĩnh) tới Colab Inference Server. Ghi đè bằng env
 # INFERENCE_SERVER_URL; đặt rỗng tường minh thì /extract-cccd/* trả 503.
 INFERENCE_SERVER_URL: str = os.getenv(
-    "INFERENCE_SERVER_URL", "https://perjury-doorstop-selection.ngrok-free.dev"
+    "INFERENCE_SERVER_URL", ""
 ).strip().rstrip("/")
 
 # Giới hạn kích thước mỗi ảnh upload lên /extract-cccd/* (MB) → vượt thì 413.
