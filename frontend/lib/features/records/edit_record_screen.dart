@@ -209,72 +209,9 @@ class _EditRecordScreenState extends State<EditRecordScreen> {
   /// Quay lại — không lưu gì.
   void _back() => Navigator.of(context).pop(null);
 
-  // ── Helper SuppField ──────────────────────────────────────────────────────
-
-  SuppField? _suppFieldByKey(String key) {
-    try {
-      return widget.formType.supp.firstWhere((sf) => sf.key == key);
-    } catch (e) {
-      return null;
-    }
-  }
-
-  List<Widget> _buildSuppFields() {
-    final layout = widget.formType.layout;
-    if (layout.isEmpty) {
-      return widget.formType.supp.map(_suppField).toList();
-    }
-
-    final List<Widget> children = [];
-    for (final block in layout) {
-      if (block is! Map<String, dynamic>) continue;
-      final map = block;
-      final type = map['type'] as String?;
-      if (type == 'section') {
-        final title = (map['title'] as String?) ?? 'Thông tin bổ sung';
-        children.add(const SizedBox(height: 6));
-        children.add(SectionLabel(
-            text: title,
-            barColor: AppColors.flagRed,
-            textColor: const Color(0xFFB01B15)));
-        children.add(const SizedBox(height: 6));
-        final fieldsList = map['fields'] as List<dynamic>?;
-        if (fieldsList != null) {
-          for (final keyObj in fieldsList) {
-            final key = keyObj.toString();
-            final suppField = _suppFieldByKey(key);
-            if (suppField != null) {
-              final labelOverride = map['label'] as String?;
-              final hintOverride = map['hint'] as String?;
-              final effectiveField = SuppField(
-                key: suppField.key,
-                label: labelOverride ?? suppField.label,
-                hint: hintOverride ?? suppField.hint,
-              );
-              children.add(_suppField(effectiveField));
-            }
-          }
-        }
-        children.add(const SizedBox(height: 10));
-      } else if (type == 'field') {
-        final key = (map['key'] as String?) ?? '';
-        if (key.isNotEmpty) {
-          final suppField = _suppFieldByKey(key);
-          if (suppField != null) {
-            final labelOverride = map['label'] as String?;
-            final hintOverride = map['hint'] as String?;
-            final effectiveField = SuppField(
-              key: suppField.key,
-              label: labelOverride ?? suppField.label,
-              hint: hintOverride ?? suppField.hint,
-            );
-            children.add(_suppField(effectiveField));
-          }
-        }
-      }
-    }
-    return children;
-  }
+  /// Trường bổ sung theo đúng thứ tự `required_fields` của biểu mẫu.
+  List<Widget> _buildSuppFields() =>
+      widget.formType.supp.map(_suppField).toList();
 
   // ── Build ─────────────────────────────────────────────────────────────────
 

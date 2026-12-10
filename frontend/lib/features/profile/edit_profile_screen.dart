@@ -29,7 +29,6 @@ class EditProfileScreen extends StatefulWidget {
 class _EditProfileScreenState extends State<EditProfileScreen> {
   final Map<String, TextEditingController> _ctrls = {};
   bool _saving = false;
-  bool _touched = false;
   Map<String, List<FieldIssue>> _issues = const {};
 
   /// Profile đang sửa (null = tạo mới). Giữ THAM CHIẾU thay vì chỉ số: lúc bấm
@@ -107,7 +106,6 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
   List<FieldIssue> _issuesOf(String key) => _issues[key] ?? const [];
 
   Future<void> _save() async {
-    setState(() => _touched = true);
     final card = _currentCard();
 
     // Chuẩn hóa họ tên, số cccd và giới tính
@@ -267,8 +265,11 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
   Widget _fieldWidget(String key, String label, String hint) {
     final c = _ctrls[key]!;
+    // Hiện kết quả kiểm tra ngay từ đầu và cập nhật theo từng lần gõ — cùng
+    // cách hiển thị với màn đối chiếu biểu mẫu (ReviewScreen).
     final issues = _issuesOf(key);
-    final warning = issues.isNotEmpty && _touched;
+    final blocking = issues.any((i) => i.blocks);
+    final warning = issues.isNotEmpty;
     final isMulti = key == 'residence' || key == 'features' || key == 'issuePlace';
     final isMono = key == 'idNumber';
 
@@ -282,7 +283,9 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         mono: isMono,
         keyboardType: isMono ? TextInputType.number : null,
         status: warning ? FieldStatus.warning : FieldStatus.valid,
-        statusText: warning ? '⚠ Cần xem lại' : '',
+        statusText: blocking
+            ? '⚠ Chưa hợp lệ'
+            : (warning ? '⚠ Cần kiểm tra' : '✓ Hợp lệ'),
         helper: warning ? issues.map((i) => i.message).join('\n') : null,
       ),
     );

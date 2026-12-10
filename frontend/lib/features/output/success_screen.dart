@@ -35,6 +35,7 @@ class _SuccessScreenState extends State<SuccessScreen> {
     setState(() => _exporting = true);
     try {
       await PdfService.exportForm(
+        context: context,
         formType: widget.formType,
         card: widget.card,
         supp: widget.supp,
@@ -97,7 +98,7 @@ class _SuccessScreenState extends State<SuccessScreen> {
                         color: Colors.white)),
                 const SizedBox(height: 10),
                 Text(
-                    '${widget.formType.title} của bạn đã được ghi nhận trên thiết bị.',
+                    '${widget.formType.title} của bạn đã được ghi nhận trên hệ thống.',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                         fontSize: 14.5,
@@ -162,7 +163,10 @@ class _SuccessScreenState extends State<SuccessScreen> {
                   child: ElevatedButton(
                     onPressed: () => Navigator.of(context).pushAndRemoveUntil(
                       MaterialPageRoute<void>(
-                          builder: (_) => const HomeShell(initialIndex: 1)),
+                          // "Về trang chủ" = tab Biểu mẫu (dùng hằng có tên —
+                          // trước đây số 1 mở nhầm tab Profile).
+                          builder: (_) =>
+                              const HomeShell(initialIndex: HomeTab.forms)),
                       (r) => false,
                     ),
                     style: ElevatedButton.styleFrom(

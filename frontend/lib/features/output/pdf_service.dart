@@ -1,9 +1,16 @@
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 
 import '../../data/models/form_type.dart';
 import '../../data/models/id_card.dart';
+import 'form_paper.dart';
 
 /// Lỗi xuất PDF đã diễn giải sẵn cho người dùng.
 class PdfExportException implements Exception {
@@ -13,169 +20,177 @@ class PdfExportException implements Exception {
   String toString() => message;
 }
 
-/// Sinh biểu mẫu hoàn chỉnh dạng PDF A4 và mở hộp thoại in / lưu.
+/// Xuất biểu mẫu hoàn chỉnh ra PDF A4 và mở hộp thoại chia sẻ / in.
+///
+/// PDF GIỐNG HỆT màn xem trước: vẽ chính widget [FormPaper] (template của
+/// biểu mẫu) ngoài màn hình thành ảnh độ phân giải cao rồi đặt vào trang PDF.
+/// Không dựng lại bố cục bằng `pdf/widgets`, không cần tải phông qua mạng
+/// (dùng phông chữ app đã có sẵn).
 class PdfService {
   const PdfService._();
 
-  static String _two(int n) => n.toString().padLeft(2, '0');
+  /// Bề rộng logic (dp) khi vẽ tờ giấy để in — gần tỉ lệ A4 hơn màn hình
+  /// điện thoại nên chữ in ra to, rõ. Nội dung/bố cục vẫn là template gốc.
+  static const double _paperWidth = 520;
+
+  /// Độ nét ảnh: 3 điểm ảnh / dp (≈ 280 dpi trên khổ A4).
+  static const double _pixelRatio = 3;
+
+  /// Lề trang PDF (point).
+  static const double _margin = 28;
 
   static Future<void> exportForm({
+    required BuildContext context,
     required FormType formType,
     required IdCardData card,
     required Map<String, String> supp,
     required String code,
   }) async {
-    // Roboto hỗ trợ đầy đủ dấu tiếng Việt, nhưng `PdfGoogleFonts` TẢI FONT QUA
-    // MẠNG lúc chạy. Offline là hỏng — báo lỗi rõ ràng thay vì ném exception thô.
-    // Muốn dùng được offline: nhúng file .ttf vào assets rồi đọc bằng
-    // `pw.Font.ttf(await rootBundle.load('assets/fonts/Roboto-Regular.ttf'))`.
-    final pw.Font base;
-    final pw.Font bold;
-    final pw.Font italic;
+    final paper = FormPaper(
+        formType: formType, card: card, supp: supp, code: code);
+
+    final ui.Image image;
     try {
-      base = await PdfGoogleFonts.robotoRegular();
-      bold = await PdfGoogleFonts.robotoBold();
-      // DEF-42: dòng ngày in nghiêng — thiếu font italic thì thư viện rơi về
-      // Helvetica-Oblique (không có dấu tiếng Việt, mất chữ "ă").
-      italic = await PdfGoogleFonts.robotoItalic();
-    } catch (_) {
-      throw const PdfExportException(
-          'Không tải được phông chữ tiếng Việt (cần mạng lần đầu). '
-          'Kiểm tra kết nối rồi thử lại.');
+      image = await _renderWidget(context, paper);
+    } catch (e) {
+      throw PdfExportException('Không dựng được biểu mẫu để xuất PDF: $e');
     }
 
-    final now = DateTime.now();
-    final dateStr =
-        'Ngày ${_two(now.day)} tháng ${_two(now.month)} năm ${now.year}';
-
-    final cardMap = card.toMap();
-    final cardRows = IdCardData.displayOrder.map((e) {
-      final v = cardMap[e[0]] ?? '';
-      return [e[1], v.trim().isEmpty ? '—' : v];
-    }).toList();
-
-    final suppRows = formType.supp.map((s) {
-      final v = (supp[s.key] ?? '').trim();
-      return [s.label, v.isEmpty ? '—' : v];
-    }).toList();
+    final List<pw.MemoryImage> pages;
+    try {
+      pages = await _toPageImages(image);
+    } finally {
+      image.dispose();
+    }
 
     final doc = pw.Document();
-    doc.addPage(
-      pw.MultiPage(
+    for (final page in pages) {
+      doc.addPage(pw.Page(
         pageFormat: PdfPageFormat.a4,
-        margin: const pw.EdgeInsets.symmetric(horizontal: 48, vertical: 56),
-        theme: pw.ThemeData.withFont(base: base, bold: bold, italic: italic),
-        build: (ctx) => [
-          pw.Center(
-            child: pw.Column(children: [
-              pw.Text('CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM',
-                  style: const pw.TextStyle(
-                      fontSize: 12, fontWeight: pw.FontWeight.bold)),
-              pw.SizedBox(height: 3),
-              pw.Text('Độc lập – Tự do – Hạnh phúc',
-                  style: const pw.TextStyle(
-                      fontSize: 12, fontWeight: pw.FontWeight.bold)),
-              pw.SizedBox(height: 5),
-              pw.Container(width: 150, height: 1, color: PdfColors.black),
-            ]),
-          ),
-          pw.SizedBox(height: 22),
-          pw.Center(
-            child: pw.Text(formType.title.toUpperCase(),
-                textAlign: pw.TextAlign.center,
-                style: const pw.TextStyle(
-                    fontSize: 16, fontWeight: pw.FontWeight.bold)),
-          ),
-          pw.SizedBox(height: 5),
-          pw.Center(
-            child: pw.Text('Mã hồ sơ: $code',
-                style: const pw.TextStyle(
-                    fontSize: 10, color: PdfColors.grey700)),
-          ),
-          pw.SizedBox(height: 20),
-          _section('I. THÔNG TIN CÔNG DÂN'),
-          _table(cardRows),
-          pw.SizedBox(height: 16),
-          _section('II. THÔNG TIN BỔ SUNG'),
-          _table(suppRows),
-          pw.SizedBox(height: 28),
-          pw.Align(
-            alignment: pw.Alignment.centerRight,
-            child: pw.Column(children: [
-              pw.Text(dateStr,
-                  style: const pw.TextStyle(
-                      fontSize: 11, fontStyle: pw.FontStyle.italic)),
-              pw.SizedBox(height: 4),
-              pw.Text('NGƯỜI KHAI',
-                  style: const pw.TextStyle(
-                      fontSize: 12, fontWeight: pw.FontWeight.bold)),
-              pw.Text('(Ký, ghi rõ họ tên)',
-                  style: const pw.TextStyle(
-                      fontSize: 10, color: PdfColors.grey700)),
-              pw.SizedBox(height: 40),
-              pw.Text(card.fullName,
-                  style: const pw.TextStyle(
-                      fontSize: 13,
-                      fontWeight: pw.FontWeight.bold,
-                      color: PdfColor.fromInt(0xFF0A2A66))),
-            ]),
-          ),
-        ],
-      ),
-    );
+        margin: const pw.EdgeInsets.all(_margin),
+        build: (_) => pw.Align(
+          alignment: pw.Alignment.topCenter,
+          child: pw.Image(page, fit: pw.BoxFit.contain),
+        ),
+      ));
+    }
 
     final safeCode = code.replaceAll('#', '');
     // sharePdf mở native share sheet: Zalo, Messenger, email, in, lưu file…
-    final pdfBytes = await doc.save();
     await Printing.sharePdf(
-      bytes: pdfBytes,
+      bytes: await doc.save(),
       filename: 'SmartID_${formType.id}_$safeCode.pdf',
     );
   }
 
-  static pw.Widget _section(String title) => pw.Container(
-        margin: const pw.EdgeInsets.only(bottom: 8),
-        padding: const pw.EdgeInsets.only(left: 8),
-        decoration: const pw.BoxDecoration(
-          border: pw.Border(
-            left: pw.BorderSide(color: PdfColor.fromInt(0xFFDA251D), width: 3),
+  /// Vẽ [widget] ngoài màn hình (không cần hiển thị) thành ảnh.
+  ///
+  /// Dùng Theme / MediaQuery / View của [context] để chữ, màu và phông giống
+  /// hệt khi hiển thị trong app.
+  static Future<ui.Image> _renderWidget(
+      BuildContext context, Widget widget) async {
+    final theme = Theme.of(context);
+    final media = MediaQuery.of(context);
+    final view = View.of(context);
+
+    final boundary = RenderRepaintBoundary();
+    const logical = Size(_paperWidth, 20000);
+    final renderView = RenderView(
+      view: view,
+      child: RenderPositionedBox(
+          alignment: Alignment.topCenter, child: boundary),
+      configuration: ViewConfiguration(
+        logicalConstraints: BoxConstraints(
+            maxWidth: logical.width, maxHeight: logical.height),
+        physicalConstraints: BoxConstraints(
+            maxWidth: logical.width, maxHeight: logical.height),
+        devicePixelRatio: 1.0,
+      ),
+    );
+
+    final pipelineOwner = PipelineOwner()..rootNode = renderView;
+    renderView.prepareInitialFrame();
+
+    final focusManager = FocusManager();
+    final buildOwner =
+        BuildOwner(focusManager: focusManager, onBuildScheduled: () {});
+
+    final root = RenderObjectToWidgetAdapter<RenderBox>(
+      container: boundary,
+      child: MediaQuery(
+        data: media,
+        child: Theme(
+          data: theme,
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            // Material trong suốt: cùng DefaultTextStyle như dưới Scaffold.
+            child: Material(
+              type: MaterialType.transparency,
+              // Cho chiều cao tự do để tờ giấy cao đúng bằng nội dung.
+              child: UnconstrainedBox(
+                constrainedAxis: Axis.horizontal,
+                alignment: Alignment.topCenter,
+                child: SizedBox(width: _paperWidth, child: widget),
+              ),
+            ),
           ),
         ),
-        child: pw.Text(title,
-            style: const pw.TextStyle(
-                fontSize: 12,
-                fontWeight: pw.FontWeight.bold,
-                color: PdfColor.fromInt(0xFF0A2A66))),
-      );
+      ),
+    ).attachToRenderTree(buildOwner);
 
-  static pw.Widget _table(List<List<String>> rows) => pw.Column(
-        children: rows
-            .map((r) => pw.Container(
-                  padding: const pw.EdgeInsets.symmetric(vertical: 5),
-                  decoration: const pw.BoxDecoration(
-                    border: pw.Border(
-                      bottom:
-                          pw.BorderSide(color: PdfColors.grey400, width: .5),
-                    ),
-                  ),
-                  child: pw.Row(
-                    crossAxisAlignment: pw.CrossAxisAlignment.start,
-                    children: [
-                      pw.SizedBox(
-                        width: 150,
-                        child: pw.Text(r[0],
-                            style: const pw.TextStyle(
-                                fontSize: 11, color: PdfColors.grey800)),
-                      ),
-                      pw.Expanded(
-                        child: pw.Text(r[1],
-                            style: const pw.TextStyle(
-                                fontSize: 11,
-                                fontWeight: pw.FontWeight.bold)),
-                      ),
-                    ],
-                  ),
-                ))
-            .toList(),
+    buildOwner.buildScope(root);
+    buildOwner.finalizeTree();
+    pipelineOwner.flushLayout();
+    pipelineOwner.flushCompositingBits();
+    pipelineOwner.flushPaint();
+
+    try {
+      return await boundary.toImage(pixelRatio: _pixelRatio);
+    } finally {
+      focusManager.dispose();
+    }
+  }
+
+  /// Chia ảnh tờ giấy thành các trang A4. Nếu chỉ dài hơn một trang chút ít
+  /// (≤ 15%) thì thu nhỏ vừa 1 trang thay vì cắt sang trang 2.
+  static Future<List<pw.MemoryImage>> _toPageImages(ui.Image image) async {
+    final availW = PdfPageFormat.a4.width - 2 * _margin;
+    final availH = PdfPageFormat.a4.height - 2 * _margin;
+    final heightAtFullWidth = image.height * availW / image.width;
+
+    if (heightAtFullWidth <= availH * 1.15) {
+      return [pw.MemoryImage(await _png(image))];
+    }
+
+    final sliceH = (availH / availW * image.width).floor();
+    final pages = <pw.MemoryImage>[];
+    for (var top = 0; top < image.height; top += sliceH) {
+      final h = math.min(sliceH, image.height - top);
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.drawColor(Colors.white, BlendMode.src);
+      canvas.drawImageRect(
+        image,
+        Rect.fromLTWH(0, top.toDouble(), image.width.toDouble(), h.toDouble()),
+        Rect.fromLTWH(0, 0, image.width.toDouble(), h.toDouble()),
+        Paint(),
       );
+      final slice =
+          await recorder.endRecording().toImage(image.width, h);
+      try {
+        pages.add(pw.MemoryImage(await _png(slice)));
+      } finally {
+        slice.dispose();
+      }
+    }
+    return pages;
+  }
+
+  static Future<Uint8List> _png(ui.Image image) async {
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    if (data == null) {
+      throw const PdfExportException('Không mã hoá được ảnh biểu mẫu.');
+    }
+    return data.buffer.asUint8List();
+  }
 }

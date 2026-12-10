@@ -211,7 +211,7 @@ class _ProcessingScreenState extends State<ProcessingScreen> {
           const Text(
               ApiConfig.useMock
                   ? 'Chế độ mock — không gọi máy chủ'
-                  : 'POST ${ApiConfig.extractPath}  ·  ${ApiConfig.baseUrl}',
+                  : 'Đang xử lí',
               textAlign: TextAlign.center,
               style: TextStyle(
                   fontSize: 11.5,

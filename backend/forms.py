@@ -8,8 +8,8 @@ trỏ tới `tblFormType.id` (UUID). Mọi nơi khác trong backend khi cần bi
 `form_id` từ client thành UUID phải đi qua `resolve_form_uuid()` — nơi DUY NHẤT
 biết hai định danh, tránh lộn xộn.
 
-`required_fields` là JSONB `[{key,label,hint}, ...]`; `layout` là JSONB mô tả
-cách hiển thị trường bổ sung. Nội dung biểu mẫu CHỈ được định nghĩa trong
+`required_fields` là JSONB `[{key,label,hint}, ...]` (bố cục giấy do template
+phía app đảm nhận, không lưu trên server). Nội dung biểu mẫu CHỈ được định nghĩa trong
 `schema.sql` (seed) — app/admin KHÔNG được tạo hay sửa biểu mẫu. Admin chỉ được
 ẨN / HIỆN biểu mẫu:
   - GET   /forms                    — công khai: biểu mẫu đang hiện.
@@ -39,7 +39,7 @@ router = APIRouter(prefix="/forms", tags=["forms"])
 
 _COLUMNS = (
     "id, slug, name, description, requires_front, requires_back, "
-    "required_fields, layout, is_active"
+    "required_fields, is_active"
 )
 
 
@@ -67,7 +67,6 @@ def _serialize(row: dict) -> dict:
         "requires_front": row["requires_front"],
         "requires_back": row["requires_back"],
         "required_fields": row["required_fields"] or [],
-        "layout": row["layout"] or [],
         "is_active": row["is_active"],
     }
     if "record_count" in row:
@@ -89,7 +88,7 @@ def list_all_forms() -> dict:
     """Admin: mọi biểu mẫu (kể cả đang ẩn) kèm số hồ sơ đã tạo."""
     rows = db.fetch_all(
         f"SELECT f.id, f.slug, f.name, f.description, f.requires_front, "
-        f"f.requires_back, f.required_fields, f.layout, f.is_active, "
+        f"f.requires_back, f.required_fields, f.is_active, "
         f"(SELECT COUNT(*) FROM tblScanRecord r WHERE r.form_type_id = f.id) "
         f"AS record_count "
         f"FROM tblFormType f ORDER BY f.name"

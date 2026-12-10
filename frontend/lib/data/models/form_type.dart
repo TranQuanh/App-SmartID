@@ -33,7 +33,6 @@ class FormType {
   final String glyph;
   final Color color;
   final Color tint;
-  final List<dynamic> layout; // JSON layout for supplemental fields rendering
 
   const FormType({
     required this.id,
@@ -45,7 +44,6 @@ class FormType {
     this.glyph = '📋',
     this.color = const Color(0xFF1656C4),
     this.tint = const Color(0xFFEAF0FB),
-    this.layout = const [],
   });
 
   /// Dựng từ phản hồi `GET /api/v1/forms`. `required_fields` là list
@@ -60,9 +58,6 @@ class FormType {
         if (f is Map<String, dynamic>) fields.add(SuppField.fromJson(f));
       }
     }
-    final layoutRaw = json['layout'];
-    final List<dynamic> layoutList = layoutRaw is List ? List<dynamic>.from(layoutRaw) : <dynamic>[];
-
     return FormType(
       id: json['slug']?.toString() ?? '',
       title: json['name']?.toString() ?? '',
@@ -77,7 +72,6 @@ class FormType {
       glyph: style.glyph,
       color: style.color,
       tint: style.tint,
-      layout: layoutList,
     );
   }
 }
@@ -131,7 +125,6 @@ const kFormTypes = <FormType>[
         hint: 'Ví dụ: Nhân viên văn phòng',
       ),
     ],
-    layout: [], // default empty layout; can be customized later
   ),
   FormType(
     id: 'health_declare',
@@ -152,7 +145,6 @@ const kFormTypes = <FormType>[
         hint: 'Nhập triệu chứng hoặc ghi "Không"',
       ),
     ],
-    layout: [],
   ),
   FormType(
     id: 'service_contract',
@@ -173,7 +165,6 @@ const kFormTypes = <FormType>[
         hint: 'Nhập tên công ty nếu ký thay tổ chức',
       ),
     ],
-    layout: [],
   ),
   FormType(
     id: 'bank_loan',

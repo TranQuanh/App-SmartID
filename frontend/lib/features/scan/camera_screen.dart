@@ -96,7 +96,7 @@ class _CameraScreenState extends State<CameraScreen> {
       }
 
       // Use a resolution that's more compatible with emulators
-      ctrl = CameraController(selectedCamera, ResolutionPreset.high,
+      ctrl = CameraController(selectedCamera, ResolutionPreset.veryHigh,
           enableAudio: false);
 
       // Không timeout: plugin tự ném CameraException khi bị từ chối quyền.

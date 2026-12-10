@@ -1,13 +1,12 @@
 import 'package:flutter/material.dart';
 
 import '../../core/theme/app_theme.dart';
-import '../../core/widgets/section_label.dart';
 import '../../data/models/form_type.dart';
 import '../../data/models/id_card.dart';
 import '../../data/models/submitted_record.dart';
 import '../../data/session/session_store.dart';
-import '../forms/templates/form_template_registry.dart';
 import '../records/edit_record_screen.dart';
+import 'form_paper.dart';
 import 'pdf_service.dart';
 import 'success_screen.dart';
 
@@ -54,8 +53,6 @@ class _PreviewScreenState extends State<PreviewScreen> {
     _supp = widget.supp;
     _record = widget.record;
   }
-
-  static String _two(int n) => n.toString().padLeft(2, '0');
 
   /// Xử lý gửi hồ sơ sau khi USER tự xác nhận đã kiểm tra thông tin.
   Future<void> _submit() async {
@@ -112,9 +109,14 @@ class _PreviewScreenState extends State<PreviewScreen> {
     }
   }
 
+  bool _exporting = false;
+
   Future<void> _download() async {
+    if (_exporting) return;
+    _exporting = true;
     try {
       await PdfService.exportForm(
+        context: context,
         formType: widget.formType,
         card: _card,
         supp: _supp,
@@ -124,6 +126,8 @@ class _PreviewScreenState extends State<PreviewScreen> {
       _snack(e.message);
     } catch (e) {
       _snack('Không xuất được PDF: $e');
+    } finally {
+      _exporting = false;
     }
   }
 
@@ -162,90 +166,6 @@ class _PreviewScreenState extends State<PreviewScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  SuppField? _suppFieldByKey(String key) {
-    try {
-      return widget.formType.supp.firstWhere((sf) => sf.key == key);
-    } catch (e) {
-      return null;
-    }
-  }
-
-  List<Widget> _buildSuppFields() {
-    final layout = widget.formType.layout;
-    if (layout.isEmpty) {
-      return widget.formType.supp.map((s) => _suppRow(s)).toList();
-    }
-
-    final List<Widget> children = [];
-    for (final block in layout) {
-      if (block is! Map<String, dynamic>) continue;
-      final map = block;
-      final type = map['type'] as String?;
-      if (type == 'section') {
-        final title = (map['title'] as String?) ?? 'Thông tin bổ sung';
-        children.add(const SizedBox(height: 6));
-        children.add(SectionLabel(
-          text: title,
-          barColor: AppColors.flagRed,
-          textColor: const Color(0xFFB01B15),
-        ));
-        children.add(const SizedBox(height: 6));
-        final fieldsList = map['fields'] as List<dynamic>?;
-        if (fieldsList != null) {
-          for (final keyObj in fieldsList) {
-            final key = keyObj.toString();
-            final suppField = _suppFieldByKey(key);
-            if (suppField != null) {
-              children.add(_suppRow(suppField));
-            }
-          }
-        }
-        children.add(const SizedBox(height: 10));
-      } else if (type == 'field') {
-        final key = (map['key'] as String?) ?? '';
-        if (key.isNotEmpty) {
-          final suppField = _suppFieldByKey(key);
-          if (suppField != null) {
-            final labelOverride = map['label'] as String?;
-            children.add(_suppRow(suppField, overrideLabel: labelOverride));
-          }
-        }
-      }
-    }
-    return children;
-  }
-
-  Widget _suppRow(SuppField s, {String? overrideLabel}) {
-    final value = _supp[s.key] ?? '';
-    final isEmpty = value.trim().isEmpty;
-    final labelText = overrideLabel ?? s.label;
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      decoration: const BoxDecoration(
-        border: Border(bottom: BorderSide(color: AppColors.lineSoft)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 120,
-            child: Text(labelText,
-                style: const TextStyle(
-                    fontSize: 12.5, color: AppColors.muted)),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(isEmpty ? '—' : value,
-                style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.ink)),
-          ),
-        ],
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -254,138 +174,23 @@ class _PreviewScreenState extends State<PreviewScreen> {
         children: [
           _header(),
           Expanded(
-            child: FormTemplateRegistry.hasTemplate(widget.formType.id)
-                ? _buildTemplateOutput()
-                : _buildGenericOutput(),
+            child: ListView(
+              padding: const EdgeInsets.all(18),
+              children: [
+                // Cùng widget với file PDF (PdfService) → bản in giống hệt.
+                FormPaper(
+                  formType: widget.formType,
+                  card: _card,
+                  supp: _supp,
+                  code: widget.code,
+                ),
+                const SizedBox(height: 8),
+              ],
+            ),
           ),
           _actions(),
         ],
       ),
-    );
-  }
-
-  /// Render bằng template riêng — bọc trong ListView + padding giống generic.
-  Widget _buildTemplateOutput() {
-    final template = FormTemplateRegistry.buildOutput(
-      formType: widget.formType,
-      card: _card,
-      supp: _supp,
-      code: widget.code,
-    );
-    return ListView(
-      padding: const EdgeInsets.all(18),
-      children: [
-        if (template != null) template,
-        const SizedBox(height: 8),
-      ],
-    );
-  }
-
-  /// Render generic (fallback) cho form chưa có template riêng.
-  Widget _buildGenericOutput() {
-    final now = DateTime.now();
-    final dateStr =
-        'Ngày ${_two(now.day)} tháng ${_two(now.month)} năm ${now.year}';
-    final cardMap = _card.toMap();
-
-    return ListView(
-      padding: const EdgeInsets.all(18),
-      children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 26),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(6),
-            boxShadow: [
-              BoxShadow(
-                  color: Colors.black.withValues(alpha: .4),
-                  blurRadius: 30,
-                  offset: const Offset(0, 14)),
-            ],
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Column(children: [
-                  const Text('CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.ink)),
-                  const SizedBox(height: 2),
-                  const Text('Độc lập – Tự do – Hạnh phúc',
-                      style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.ink)),
-                  const SizedBox(height: 6),
-                  Container(
-                      width: 120, height: 1.5, color: AppColors.ink),
-                ]),
-              ),
-              const SizedBox(height: 16),
-              Center(
-                child: Column(children: [
-                  Text(widget.formType.title.toUpperCase(),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                          fontSize: 16.5,
-                          fontWeight: FontWeight.w900,
-                          height: 1.3,
-                          color: AppColors.ink)),
-                  const SizedBox(height: 5),
-                  Text('Mã hồ sơ: ${widget.code}',
-                      style: const TextStyle(
-                          fontSize: 11,
-                          color: AppColors.muted,
-                          fontFamily: 'monospace')),
-                ]),
-              ),
-              const SizedBox(height: 18),
-              _sectionTitle('I. THÔNG TIN CÔNG DÂN'),
-              ...IdCardData.displayOrder.map((e) => _row(
-                  e[1],
-                  (cardMap[e[0]] ?? '').trim().isEmpty
-                      ? '—'
-                      : cardMap[e[0]]!)),
-              const SizedBox(height: 16),
-              _sectionTitle('II. THÔNG TIN BỔ SUNG'),
-              ..._buildSuppFields(),
-              const SizedBox(height: 20),
-              Align(
-                alignment: Alignment.centerRight,
-                child: SizedBox(
-                  width: 180,
-                  child: Column(children: [
-                    Text(dateStr,
-                        style: const TextStyle(
-                            fontSize: 11.5,
-                            fontStyle: FontStyle.italic,
-                            color: AppColors.inkSoft)),
-                    const SizedBox(height: 4),
-                    const Text('NGƯỜI KHAI',
-                        style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w700,
-                            color: AppColors.ink)),
-                    const Text('(Ký, ghi rõ họ tên)',
-                        style: TextStyle(
-                            fontSize: 10.5, color: AppColors.muted)),
-                    const SizedBox(height: 26),
-                    Text(_card.fullName,
-                        style: const TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w800,
-                            color: AppColors.navy)),
-                  ]),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
     );
   }
 
@@ -576,43 +381,4 @@ class _PreviewScreenState extends State<PreviewScreen> {
     );
   }
 
-
-  Widget _sectionTitle(String t) => Container(
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.only(left: 8),
-        decoration: const BoxDecoration(
-          border: Border(left: BorderSide(color: AppColors.flagRed, width: 3)),
-        ),
-        child: Text(t,
-            style: const TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w800,
-                color: AppColors.navy)),
-      );
-
-  Widget _row(String label, String value) => Container(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: AppColors.lineSoft)),
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SizedBox(
-              width: 120,
-              child: Text(label,
-                  style: const TextStyle(
-                      fontSize: 12.5, color: AppColors.muted)),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(value,
-                  style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: AppColors.ink)),
-            ),
-          ],
-        ),
-      );
 }

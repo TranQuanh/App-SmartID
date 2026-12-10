@@ -94,7 +94,6 @@ CREATE TABLE IF NOT EXISTS tblFormType (
     requires_front  BOOLEAN NOT NULL DEFAULT TRUE,
     requires_back   BOOLEAN NOT NULL DEFAULT FALSE,
     required_fields JSONB,           -- [{key,label,hint}, ...]
-    layout          JSONB,           -- layout specification for supplemental fields
     is_active       BOOLEAN NOT NULL DEFAULT TRUE,
     created_at      TIMESTAMP NOT NULL DEFAULT NOW()
 );
@@ -113,16 +112,8 @@ BEGIN
     END IF;
 END $$;
 
--- Migration: thêm cột layout nếu DB cũ chưa có
-DO $$
-BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE lower(table_name) = 'tblformtype' AND column_name = 'layout'
-    ) THEN
-        ALTER TABLE tblFormType ADD COLUMN layout JSONB;
-    END IF;
-END $$;
+-- Migration: xoá cột layout (không dùng — bố cục giấy do template phía app lo)
+ALTER TABLE tblFormType DROP COLUMN IF EXISTS layout;
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 4. tblScanRecord — kết quả trích xuất (lịch sử của người dùng)
@@ -308,7 +299,7 @@ END $$;
 -- Seed: 10 loại biểu mẫu (khớp kFormTypes phía frontend)
 -- ON CONFLICT DO UPDATE để DB cũ được làm mới sang JSONB có label/hint.
 -- ─────────────────────────────────────────────────────────────────────────────
-INSERT INTO tblFormType (slug, name, description, requires_front, requires_back, required_fields, layout)
+INSERT INTO tblFormType (slug, name, description, requires_front, requires_back, required_fields)
 VALUES
     ('atm_open',
      'Đăng ký mở thẻ ATM',
@@ -317,8 +308,7 @@ VALUES
      JSONB_BUILD_ARRAY(
          JSONB_BUILD_OBJECT('key', 'phone',      'label', 'Số điện thoại liên hệ',  'hint', 'Nhập số điện thoại đang sử dụng'),
          JSONB_BUILD_OBJECT('key', 'occupation', 'label', 'Nghề nghiệp hiện tại',   'hint', 'Ví dụ: Nhân viên văn phòng')
-     ),
-     NULL),
+     )),
 
     ('health_declare',
      'Khai báo y tế',
@@ -327,8 +317,7 @@ VALUES
      JSONB_BUILD_ARRAY(
          JSONB_BUILD_OBJECT('key', 'phone',    'label', 'Số điện thoại liên hệ',  'hint', 'Nhập số điện thoại đang sử dụng'),
          JSONB_BUILD_OBJECT('key', 'symptoms', 'label', 'Triệu chứng (nếu có)',   'hint', 'Nhập triệu chứng hoặc ghi "Không"')
-     ),
-     NULL),
+     )),
 
     ('service_contract',
      'Hợp đồng dịch vụ',
@@ -337,8 +326,7 @@ VALUES
      JSONB_BUILD_ARRAY(
          JSONB_BUILD_OBJECT('key', 'phone',   'label', 'Số điện thoại liên hệ', 'hint', 'Nhập số điện thoại đang sử dụng'),
          JSONB_BUILD_OBJECT('key', 'company', 'label', 'Công ty / đơn vị',      'hint', 'Nhập tên công ty nếu ký thay tổ chức')
-     ),
-     NULL),
+     )),
 
     ('bank_loan',
      'Đề nghị vay vốn tiêu dùng',
@@ -349,8 +337,7 @@ VALUES
          JSONB_BUILD_OBJECT('key', 'monthly_income', 'label', 'Thu nhập bình quân hằng tháng', 'hint', 'Ví dụ: 15.000.000 đồng'),
          JSONB_BUILD_OBJECT('key', 'loan_amount',    'label', 'Số tiền đề nghị vay',           'hint', 'Ví dụ: 50.000.000 đồng'),
          JSONB_BUILD_OBJECT('key', 'loan_purpose',   'label', 'Mục đích vay',                  'hint', 'Ví dụ: Mua sắm thiết bị gia đình')
-     ),
-     NULL),
+     )),
 
     ('sim_register',
      'Đăng ký thông tin thuê bao',
@@ -359,8 +346,7 @@ VALUES
      JSONB_BUILD_ARRAY(
          JSONB_BUILD_OBJECT('key', 'subscriber_number', 'label', 'Số thuê bao', 'hint', 'Số điện thoại cần đăng ký'),
          JSONB_BUILD_OBJECT('key', 'carrier',           'label', 'Nhà mạng',    'hint', 'Ví dụ: Viettel, VinaPhone, MobiFone')
-     ),
-     NULL),
+     )),
 
     ('residence_change',
      'Thay đổi thông tin cư trú',
@@ -370,8 +356,7 @@ VALUES
          JSONB_BUILD_OBJECT('key', 'phone',          'label', 'Số điện thoại liên hệ',  'hint', 'Nhập số điện thoại đang sử dụng'),
          JSONB_BUILD_OBJECT('key', 'change_content', 'label', 'Nội dung đề nghị',       'hint', 'Ví dụ: Đăng ký tạm trú'),
          JSONB_BUILD_OBJECT('key', 'new_address',    'label', 'Địa chỉ nơi cư trú mới', 'hint', 'Số nhà, đường, phường/xã, tỉnh/thành phố')
-     ),
-     NULL),
+     )),
 
     ('job_application',
      'Đơn xin việc',
@@ -383,8 +368,7 @@ VALUES
          JSONB_BUILD_OBJECT('key', 'education', 'label', 'Trình độ học vấn / chuyên môn', 'hint', 'Ví dụ: Cử nhân Quản trị kinh doanh'),
          JSONB_BUILD_OBJECT('key', 'phone',     'label', 'Số điện thoại liên hệ',         'hint', 'Nhập số điện thoại đang sử dụng'),
          JSONB_BUILD_OBJECT('key', 'email',     'label', 'Email',                         'hint', 'Địa chỉ email liên hệ')
-     ),
-     NULL),
+     )),
 
     ('social_insurance',
      'Tham gia BHXH, BHYT',
@@ -394,8 +378,7 @@ VALUES
          JSONB_BUILD_OBJECT('key', 'phone',     'label', 'Số điện thoại liên hệ',              'hint', 'Nhập số điện thoại đang sử dụng'),
          JSONB_BUILD_OBJECT('key', 'workplace', 'label', 'Đơn vị công tác',                    'hint', 'Tên cơ quan, công ty đang làm việc'),
          JSONB_BUILD_OBJECT('key', 'hospital',  'label', 'Nơi đăng ký khám chữa bệnh ban đầu', 'hint', 'Ví dụ: Bệnh viện Đa khoa quận 1')
-     ),
-     NULL),
+     )),
 
     ('hotel_checkin',
      'Khai báo lưu trú',
@@ -406,8 +389,7 @@ VALUES
          JSONB_BUILD_OBJECT('key', 'room_number',   'label', 'Số phòng',              'hint', 'Ví dụ: 305'),
          JSONB_BUILD_OBJECT('key', 'checkin_date',  'label', 'Ngày đến',              'hint', 'DD/MM/YYYY'),
          JSONB_BUILD_OBJECT('key', 'checkout_date', 'label', 'Ngày đi (dự kiến)',     'hint', 'DD/MM/YYYY')
-     ),
-     NULL),
+     )),
 
     ('vehicle_register',
      'Đăng ký xe máy',
@@ -419,13 +401,11 @@ VALUES
          JSONB_BUILD_OBJECT('key', 'vehicle_color',  'label', 'Màu sơn',               'hint', 'Ví dụ: Đỏ đen'),
          JSONB_BUILD_OBJECT('key', 'engine_number',  'label', 'Số máy',                'hint', 'In trên lốc máy / hoá đơn'),
          JSONB_BUILD_OBJECT('key', 'chassis_number', 'label', 'Số khung',              'hint', 'In trên khung xe / hoá đơn')
-     ),
-     NULL)
+     ))
 
 ON CONFLICT (slug) DO UPDATE SET
     name            = EXCLUDED.name,
     description     = EXCLUDED.description,
     requires_front  = EXCLUDED.requires_front,
     requires_back   = EXCLUDED.requires_back,
-    required_fields = EXCLUDED.required_fields,
-    layout          = EXCLUDED.layout;
+    required_fields = EXCLUDED.required_fields;
